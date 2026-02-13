@@ -26,12 +26,27 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import ssl
 
 import pkcs11
 from pkcs11 import Mechanism
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 import requests
+from requests.adapters import HTTPAdapter
+
+
+class TLSAdapter(HTTPAdapter):
+    """HTTPS adapter with custom SSL context for TLS 1.2+ enforcement."""
+
+    def __init__(self, ssl_context=None, **kwargs):
+        self._ssl_context = ssl_context
+        super().__init__(**kwargs)
+
+    def init_poolmanager(self, *args, **kwargs):
+        if self._ssl_context is not None:
+            kwargs["ssl_context"] = self._ssl_context
+        return super().init_poolmanager(*args, **kwargs)
 
 
 def open_token_session(library_path: str, pin: str, token_label: str | None = None):
@@ -131,14 +146,41 @@ def test_signing(session, cert_id: bytes) -> bool:
 
 def https_request(url: str, ca_cert: str | None = None, no_verify: bool = False):
     """
-    Simple HTTPS GET request (server-side TLS only, no client cert).
+    HTTPS GET request with proper TLS 1.2+ configuration.
+
+    Uses a custom SSL context to enforce TLS 1.2+ and select strong ciphers,
+    fixing SSLV3_ALERT_HANDSHAKE_FAILURE on servers that reject older TLS.
 
     Args:
         ca_cert: Path to CA certificate (.pem) for self-signed servers
         no_verify: Disable SSL verification entirely (insecure, for testing)
     """
+    ctx = ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+
+    if no_verify:
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+
     verify: str | bool = ca_cert if ca_cert else (not no_verify)
-    response = requests.get(url, timeout=10, verify=verify)
+
+    s = requests.Session()
+    s.mount("https://", TLSAdapter(ssl_context=ctx))
+
+    try:
+        response = s.get(url, timeout=10, verify=verify)
+    except requests.exceptions.SSLError as e:
+        err_msg = str(e).lower()
+        if "handshake failure" in err_msg or "certificate required" in err_msg:
+            print("  SSL handshake failed.")
+            print("  Likely cause: server requires client certificate (mTLS).")
+            print("  Python's ssl module cannot delegate TLS signing to PKCS#11.")
+            print("  Working alternatives:")
+            print("    1. curl --engine pkcs11 --keyform engine --key 'pkcs11:...' <url>")
+            print("    2. M2Crypto + OpenSSL engine_pkcs11 (libp11)")
+            print("    3. OpenSSL 3.0+ pkcs11-provider")
+        raise
+
     print(f"  Status: {response.status_code}")
     print(f"  Content-Type: {response.headers.get('Content-Type', 'N/A')}")
     print(f"  Body: {response.text[:300]}...")
